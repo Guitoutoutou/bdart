@@ -74,7 +74,10 @@ const ZOOM_MAX: f32 = 16.0;
 /// Action destructive qui attend une confirmation.
 #[derive(Clone, Copy, PartialEq)]
 enum Confirm {
+    /// Page vide : efface l'image affichée.
     Reset,
+    /// Efface tout, y compris toutes les images de l'animation.
+    ResetAll,
     DeleteFrame,
 }
 
@@ -191,39 +194,56 @@ impl AtelierApp {
                 self.timer_end = None;
                 self.timer_done = Some(now);
                 self.set_status(ctx, "Temps écoulé !");
+                crate::sound::chime();
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(200));
             }
         }
-        if self.timer_done.is_some_and(|t| now - t < 8.0) {
+        // L'affichage clignote jusqu'à ce qu'on remette le chronomètre à zéro ou qu'on le relance.
+        if self.timer_done.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
+    }
+
+    /// Temps écoulé : `Some(true/false)` en alternance (clignotement), `None` sinon.
+    /// Le clignotement dure jusqu'à la remise à zéro du chronomètre.
+    fn flash_phase(&self, now: f64) -> Option<bool> {
+        self.timer_done.map(|t| (((now - t) * 1.6) as i64) % 2 == 0)
     }
 
     fn timer_panel(&mut self, ui: &mut egui::Ui) {
         section_title(ui, "Chronomètre");
         let now = ui.input(|i| i.time);
         let running = self.timer_end.is_some();
-        let flashing = self
-            .timer_done
-            .is_some_and(|t| now - t < 8.0 && (((now - t) * 2.0) as i64) % 2 == 0);
+        // Temps écoulé : le cadre clignote (rouge doux / sombre) sans arrêt jusqu'à la remise à zéro.
+        let flashing = self.flash_phase(now) == Some(true);
         let secs = self.timer_left.ceil() as u64;
-        let color = if self.timer_done.is_some() {
-            if flashing { Color32::WHITE } else { ALERT }
+        let (color, bg) = if self.timer_done.is_some() {
+            if flashing {
+                (Color32::WHITE, ALERT.gamma_multiply(0.75))
+            } else {
+                (ALERT, BG_DARK)
+            }
         } else if running && secs <= 10 {
-            Color32::from_rgb(0xff, 0xb3, 0x4f)
+            (Color32::from_rgb(0xff, 0xb3, 0x4f), Color32::TRANSPARENT)
         } else if running {
-            Color32::WHITE
+            (Color32::WHITE, Color32::TRANSPARENT)
         } else {
-            Color32::from_gray(210)
+            (Color32::from_gray(210), Color32::TRANSPARENT)
         };
         ui.vertical_centered(|ui| {
-            ui.label(
-                RichText::new(format!("{:02}:{:02}", secs / 60, secs % 60))
-                    .size(34.0)
-                    .strong()
-                    .color(color),
-            );
+            egui::Frame::new()
+                .fill(bg)
+                .corner_radius(8)
+                .inner_margin(Margin::symmetric(14, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("{:02}:{:02}", secs / 60, secs % 60))
+                            .size(34.0)
+                            .strong()
+                            .color(color),
+                    );
+                });
         });
         ui.add_space(2.0);
 
@@ -264,7 +284,16 @@ impl AtelierApp {
             if !running {
                 start = start.fill(ACCENT);
             }
-            if ui.add(start).on_hover_text("Lancer ou mettre en pause le chronomètre").clicked() {
+            let time_up = self.timer_done.is_some();
+            if ui
+                .add_enabled(!time_up, start)
+                .on_hover_text(if time_up {
+                    "Appuyez sur « Remise à zéro » pour arrêter le clignotement"
+                } else {
+                    "Lancer ou mettre en pause le chronomètre"
+                })
+                .clicked()
+            {
                 if let Some(end) = self.timer_end {
                     self.timer_left = (end - now).max(0.0);
                     self.timer_end = None;
@@ -276,8 +305,14 @@ impl AtelierApp {
                     self.timer_end = Some(now + self.timer_left);
                 }
             }
+            let mut reset_btn = egui::Button::new("Remise à zéro").min_size(Vec2::new(w, 28.0));
+            if time_up {
+                reset_btn = egui::Button::new(RichText::new("Remise à zéro").strong().color(Color32::WHITE))
+                    .min_size(Vec2::new(w, 28.0))
+                    .fill(ALERT.gamma_multiply(0.7));
+            }
             if ui
-                .add(egui::Button::new("Remise à zéro").min_size(Vec2::new(w, 28.0)))
+                .add(reset_btn)
                 .on_hover_text("Revenir à la durée choisie")
                 .clicked()
             {
@@ -410,7 +445,7 @@ impl AtelierApp {
                 }
                 if ui
                     .add(egui::Button::new("Remettre à zéro").min_size(Vec2::new(0.0, 28.0)))
-                    .on_hover_text("Tout effacer et repartir d'une page blanche")
+                    .on_hover_text("Effacer le dessin : remettre une page vide")
                     .clicked()
                 {
                     self.confirm = Some(Confirm::Reset);
@@ -419,30 +454,45 @@ impl AtelierApp {
         });
     }
 
-    /// Remet tout à zéro : une seule page blanche, calques d'origine, une seule image.
+    /// Page vide : efface le dessin de l'image affichée (les autres images restent).
+    fn clear_page(&mut self, ctx: &egui::Context) {
+        self.doc.clear_page();
+        self.set_status(ctx, "Page vide.");
+    }
+
+    /// Tout effacer : une seule page blanche, calques d'origine, une seule image.
     fn reset_all(&mut self, ctx: &egui::Context) {
         self.doc = Document::new(self.doc.orientation);
         self.playing = false;
         self.renaming = None;
-        self.set_status(ctx, "Page remise à zéro.");
+        self.set_status(ctx, "Tout a été remis à zéro.");
     }
 
     /// Fenêtre « Êtes-vous sûr ? » pour les actions qu'on ne peut pas annuler.
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(what) = self.confirm else { return };
+        let several = self.doc.frame_count() > 1;
         let (title, text, yes) = match what {
-            Confirm::Reset => (
+            Confirm::Reset | Confirm::ResetAll => (
                 "Remettre à zéro ?",
-                "Tout le dessin et toutes les images de l'animation seront effacés.\nCette action ne peut pas être annulée.",
-                "Oui, tout effacer",
+                if several {
+                    "Le dessin de cette image sera effacé : page vide.
+Cette action ne peut pas être annulée."
+                } else {
+                    "Tout le dessin sera effacé : page vide.
+Cette action ne peut pas être annulée."
+                },
+                if several { "Vider cette image" } else { "Oui, page vide" },
             ),
             Confirm::DeleteFrame => (
                 "Supprimer cette image ?",
-                "L'image affichée sera supprimée de l'animation.\nCette action ne peut pas être annulée.",
+                "L'image affichée sera supprimée de l'animation.
+Cette action ne peut pas être annulée.",
                 "Oui, supprimer",
             ),
         };
-        let mut answer = None;
+        let mut run = None;
+        let mut cancel = false;
         egui::Window::new(title)
             .collapsible(false)
             .resizable(false)
@@ -451,28 +501,39 @@ impl AtelierApp {
                 ui.label(text);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let ok = egui::Button::new(RichText::new(yes).strong().color(Color32::WHITE)).fill(ALERT.gamma_multiply(0.6));
-                    if ui.add(ok).clicked() {
-                        answer = Some(true);
+                    let danger = |t: &str| {
+                        egui::Button::new(RichText::new(t).strong().color(Color32::WHITE))
+                            .fill(ALERT.gamma_multiply(0.6))
+                    };
+                    if ui.add(danger(yes)).clicked() {
+                        run = Some(what);
+                    }
+                    if what == Confirm::Reset && several {
+                        if ui
+                            .add(danger("Tout effacer (toutes les images)"))
+                            .on_hover_text("Supprime aussi toutes les autres images de l'animation")
+                            .clicked()
+                        {
+                            run = Some(Confirm::ResetAll);
+                        }
                     }
                     if ui.button("Annuler").clicked() {
-                        answer = Some(false);
+                        cancel = true;
                     }
                 });
             });
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            answer = Some(false);
+            cancel = true;
         }
-        match answer {
-            Some(true) => {
-                match what {
-                    Confirm::Reset => self.reset_all(ctx),
-                    Confirm::DeleteFrame => self.doc.delete_frame(),
-                }
-                self.confirm = None;
+        if let Some(action) = run {
+            match action {
+                Confirm::Reset => self.clear_page(ctx),
+                Confirm::ResetAll => self.reset_all(ctx),
+                Confirm::DeleteFrame => self.doc.delete_frame(),
             }
-            Some(false) => self.confirm = None,
-            None => {}
+            self.confirm = None;
+        } else if cancel {
+            self.confirm = None;
         }
     }
 
@@ -842,6 +903,12 @@ impl AtelierApp {
         }
         if let Some(t) = &self.texture {
             painter.image(t.id(), page, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        }
+
+        // Temps écoulé : le dessin clignote (voile rouge doux + cadre) jusqu'à la remise à zéro.
+        if self.flash_phase(ctx.input(|i| i.time)) == Some(true) {
+            painter.rect_filled(page, 0, ALERT.gamma_multiply(0.30));
+            painter.rect_stroke(view.shrink(3.0), 0, Stroke::new(6.0, ALERT), StrokeKind::Inside);
         }
 
         // ---------------------------------------------------------- input

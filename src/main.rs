@@ -3,6 +3,7 @@
 mod app;
 mod canvas;
 mod print;
+mod sound;
 
 // ---------------------------------------------------------------- Windows / bureau
 

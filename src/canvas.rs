@@ -342,6 +342,17 @@ impl Document {
         self.mark_dirty(self.full_rect());
     }
 
+    /// Page vide : efface tous les calques de l'image courante.
+    pub fn clear_page(&mut self) {
+        self.end_stroke();
+        for layer in &mut self.layers {
+            layer.pixels.fill(layer.blank);
+        }
+        self.undo.clear();
+        self.redo.clear();
+        self.mark_dirty(self.full_rect());
+    }
+
     pub fn goto_frame(&mut self, i: usize) {
         self.end_stroke();
         if i >= self.frames.len() || i == self.current {
