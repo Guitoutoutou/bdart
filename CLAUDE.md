@@ -31,8 +31,9 @@ Notes pour continuer le travail avec Claude Code.
 - `src/print.rs` : impression via la boîte de dialogue Windows.
 
 ## Choix demandés par la personne
-- Zoom par défaut 62 % (`DEFAULT_ZOOM`, en paysage ; en portrait la page entière). La page est **fixe et centrée** :
-  aucun déplacement (ni clic droit, ni clic milieu, ni Espace) ; le zoom ne la décale pas.
+- Zoom **fixe et non réglable** : 62 % (`DEFAULT_ZOOM`) en paysage, 63 % (`FULLSCREEN_ZOOM`) en plein écran ;
+  en portrait la page entière (`apply_zoom`). Plus de boutons, molette, pincement ni touches de zoom.
+  La page est **fixe et centrée** : aucun déplacement (ni clic droit, ni clic milieu, ni Espace).
 - Seulement Stylo et Gomme ; tailles rapides 5, 15, 30 et 80 px + curseur de taille ; pas de réglage d'opacité.
 - 60 couleurs dans l'ordre de la roue chromatique (+ noir/gris/blanc), à gauche.
 - Interface en français.

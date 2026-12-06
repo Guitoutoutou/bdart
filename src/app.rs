@@ -65,8 +65,9 @@ const SIZE_PRESETS: [f32; 4] = [5.0, 15.0, 30.0, 80.0];
 /// Hauteur réservée au chronomètre sous la liste des calques.
 const TIMER_H: f32 = 150.0;
 const ALERT: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
-/// Zoom au démarrage (page A4 en paysage).
+/// Zoom fixe (non réglable) de la page A4 en paysage ; 63 % en plein écran.
 const DEFAULT_ZOOM: f32 = 0.62;
+const FULLSCREEN_ZOOM: f32 = 0.63;
 const ZOOM_MIN: f32 = 0.05;
 const ZOOM_MAX: f32 = 16.0;
 
@@ -80,7 +81,6 @@ pub struct AtelierApp {
     color: Color32,
     zoom: f32,
     pan: Vec2,
-    fit_pending: bool,
     status: Option<(String, f64)>,
     renaming: Option<usize>,
     hwnd: isize,
@@ -111,7 +111,6 @@ impl AtelierApp {
             color: Color32::BLACK,
             zoom: DEFAULT_ZOOM,
             pan: Vec2::ZERO,
-            fit_pending: true,
             status: None,
             renaming: None,
             hwnd: window_handle(cc),
@@ -269,18 +268,13 @@ impl AtelierApp {
         });
     }
 
-    /// La page reste toujours centrée : le zoom ne la déplace pas.
-    fn zoom_by(&mut self, factor: f32, _anchor: Option<Pos2>, _view: Rect) {
-        self.zoom = (self.zoom * factor).clamp(ZOOM_MIN, ZOOM_MAX);
+    /// Le zoom n'est pas réglable et la page reste centrée : 62 % en paysage
+    /// (63 % en plein écran) ; en portrait, la page entière (elle est plus haute).
+    fn apply_zoom(&mut self, ctx: &egui::Context, view: Rect) {
         self.pan = Vec2::ZERO;
-    }
-
-    /// Vue par défaut : 62 % en paysage ; en portrait la page entière (elle est plus haute).
-    fn reset_view(&mut self, view: Rect) {
         if self.doc.orientation == Orientation::Paysage {
-            self.zoom = DEFAULT_ZOOM;
-            self.pan = Vec2::ZERO;
-        } else {
+            self.zoom = if is_fullscreen(ctx) { FULLSCREEN_ZOOM } else { DEFAULT_ZOOM };
+        } else if view.width() > 50.0 {
             self.fit(view);
         }
     }
@@ -337,7 +331,7 @@ impl AtelierApp {
 
     // ------------------------------------------------------------------ panels
 
-    fn toolbar(&mut self, ui: &mut egui::Ui, view: Rect) {
+    fn toolbar(&mut self, ui: &mut egui::Ui, _view: Rect) {
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new("Atelier").strong().size(17.0).color(ACCENT));
             ui.add_space(14.0);
@@ -351,7 +345,6 @@ impl AtelierApp {
                 .clicked()
             {
                 self.doc.set_orientation(Orientation::Portrait);
-                self.fit_pending = true;
             }
             if ui
                 .add(egui::Button::selectable(!portrait, "Paysage"))
@@ -359,34 +352,6 @@ impl AtelierApp {
                 .clicked()
             {
                 self.doc.set_orientation(Orientation::Paysage);
-                self.fit_pending = true;
-            }
-            ui.separator();
-
-            ui.label(RichText::new("Zoom").color(TEXT_DIM));
-            if ui.button(" − ").on_hover_text("Dézoomer (touche -)").clicked() {
-                self.zoom_by(1.0 / 1.25, None, view);
-            }
-            let mut pct = self.zoom * 100.0;
-            let r = ui.add(
-                egui::DragValue::new(&mut pct)
-                    .range(ZOOM_MIN * 100.0..=ZOOM_MAX * 100.0)
-                    .speed(1.0)
-                    .suffix(" %")
-                    .max_decimals(0),
-            );
-            if r.changed() {
-                self.zoom = (pct / 100.0).clamp(ZOOM_MIN, ZOOM_MAX);
-            }
-            if ui.button(" + ").on_hover_text("Zoomer (touche +)").clicked() {
-                self.zoom_by(1.25, None, view);
-            }
-            if ui.button("Ajuster").on_hover_text("Voir toute la page (touche 0)").clicked() {
-                self.fit(view);
-            }
-            if ui.button("100 %").on_hover_text("Taille réelle (touche 1)").clicked() {
-                self.zoom = 1.0;
-                self.pan = Vec2::ZERO;
             }
             ui.separator();
 
@@ -431,7 +396,6 @@ impl AtelierApp {
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         set_fullscreen(ctx, !is_fullscreen(ctx));
-        self.fit_pending = true;
     }
 
     fn brushes_panel(&mut self, ui: &mut egui::Ui) {
@@ -669,10 +633,7 @@ impl AtelierApp {
     fn canvas_area(&mut self, ui: &mut egui::Ui) {
         let (view, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let ctx = ui.ctx().clone();
-        if self.fit_pending && view.width() > 50.0 {
-            self.reset_view(view);
-            self.fit_pending = false;
-        }
+        self.apply_zoom(&ctx, view);
         self.sync_texture(&ctx);
 
         let painter = ui.painter_at(view);
@@ -695,12 +656,10 @@ impl AtelierApp {
         }
 
         // ---------------------------------------------------------- input
-        let (pointer, scroll, zoom_delta, primary_pressed, primary_down, events) =
+        let (pointer, primary_pressed, primary_down, events) =
             ctx.input(|i| {
                 (
                     i.pointer.hover_pos(),
-                    i.smooth_scroll_delta,
-                    i.zoom_delta(),
                     i.pointer.primary_pressed(),
                     i.pointer.primary_down(),
                     i.events.clone(),
@@ -708,19 +667,8 @@ impl AtelierApp {
             });
         let hovered = resp.hovered();
 
-        // zoom with the mouse wheel (or pinch), towards the cursor
-        if hovered {
-            let mut factor = zoom_delta;
-            if scroll.y.abs() > 0.0 {
-                factor *= (scroll.y * 0.0025).exp();
-            }
-            if (factor - 1.0).abs() > 1e-4 {
-                self.zoom_by(factor, pointer, view);
-            }
-        }
-
-        // La page est fixe : aucun déplacement (ni clic droit, ni clic milieu, ni Espace).
-        self.pan = Vec2::ZERO;
+        // Zoom non réglable (ni molette, ni pincement, ni touches) et page fixe :
+        // aucun déplacement (ni clic droit, ni clic milieu, ni Espace).
 
         let to_img = |p: Pos2, page: Rect, zoom: f32| -> (f32, f32) {
             ((p.x - page.left()) / zoom, (p.y - page.top()) / zoom)
@@ -799,11 +747,11 @@ impl AtelierApp {
         });
     }
 
-    fn shortcuts(&mut self, ctx: &egui::Context, view: Rect) {
+    fn shortcuts(&mut self, ctx: &egui::Context, _view: Rect) {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
-        let (undo, redo, print, plus, minus, fit, one, bigger, smaller, full, esc) = ctx.input_mut(|i| {
+        let (undo, redo, print, bigger, smaller, full, esc) = ctx.input_mut(|i| {
             let cmd = egui::Modifiers::COMMAND;
             // Ctrl + Z is deliberately ignored: only the Z key alone goes back.
             let _ = i.consume_key(cmd, Key::Z);
@@ -812,10 +760,6 @@ impl AtelierApp {
                 i.consume_key(egui::Modifiers::NONE, Key::Z),
                 redo,
                 i.consume_key(cmd, Key::P),
-                i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals),
-                i.key_pressed(Key::Minus),
-                i.key_pressed(Key::Num0),
-                i.key_pressed(Key::Num1),
                 i.key_pressed(Key::CloseBracket),
                 i.key_pressed(Key::OpenBracket),
                 i.consume_key(egui::Modifiers::NONE, Key::F11),
@@ -839,19 +783,6 @@ impl AtelierApp {
         }
         if redo {
             self.doc.redo();
-        }
-        if plus {
-            self.zoom_by(1.25, None, view);
-        }
-        if minus {
-            self.zoom_by(1.0 / 1.25, None, view);
-        }
-        if fit {
-            self.fit(view);
-        }
-        if one {
-            self.zoom = 1.0;
-            self.pan = Vec2::ZERO;
         }
         // [ and ] step through the three sizes
         let cur = self.size();
