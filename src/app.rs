@@ -74,10 +74,8 @@ const ZOOM_MAX: f32 = 16.0;
 /// Action destructive qui attend une confirmation.
 #[derive(Clone, Copy, PartialEq)]
 enum Confirm {
-    /// Page vide : efface l'image affichée.
+    /// Remise à zéro complète (comme F5).
     Reset,
-    /// Efface tout, y compris toutes les images de l'animation.
-    ResetAll,
     DeleteFrame,
 }
 
@@ -445,7 +443,7 @@ impl AtelierApp {
                 }
                 if ui
                     .add(egui::Button::new("Remettre à zéro").min_size(Vec2::new(0.0, 28.0)))
-                    .on_hover_text("Effacer le dessin : remettre une page vide")
+                    .on_hover_text("Tout remettre comme au démarrage : page vide, calques, images, chronomètre")
                     .clicked()
                 {
                     self.confirm = Some(Confirm::Reset);
@@ -454,35 +452,35 @@ impl AtelierApp {
         });
     }
 
-    /// Page vide : efface le dessin de l'image affichée (les autres images restent).
-    fn clear_page(&mut self, ctx: &egui::Context) {
-        self.doc.clear_page();
-        self.set_status(ctx, "Page vide.");
-    }
-
-    /// Tout effacer : une seule page blanche, calques d'origine, une seule image.
+    /// Remise à zéro complète, comme un rechargement de la page (F5) : page blanche en
+    /// paysage, calques d'origine (noms, ordre), une seule image, pinceau, couleur,
+    /// tailles et chronomètre comme au démarrage.
     fn reset_all(&mut self, ctx: &egui::Context) {
-        self.doc = Document::new(self.doc.orientation);
+        self.doc = Document::new(Orientation::Paysage);
         self.playing = false;
+        self.fps = 8;
+        self.next_flip = 0.0;
+        self.shown_frame = usize::MAX;
         self.renaming = None;
+        self.brush = BrushKind::Stylo;
+        self.sizes = [5.0, 30.0];
+        self.opacity = 1.0;
+        self.color = Color32::BLACK;
+        self.timer_total = 10.0 * 60.0;
+        self.timer_reset();
         self.set_status(ctx, "Tout a été remis à zéro.");
     }
 
     /// Fenêtre « Êtes-vous sûr ? » pour les actions qu'on ne peut pas annuler.
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(what) = self.confirm else { return };
-        let several = self.doc.frame_count() > 1;
         let (title, text, yes) = match what {
-            Confirm::Reset | Confirm::ResetAll => (
+            Confirm::Reset => (
                 "Remettre à zéro ?",
-                if several {
-                    "Le dessin de cette image sera effacé : page vide.
-Cette action ne peut pas être annulée."
-                } else {
-                    "Tout le dessin sera effacé : page vide.
-Cette action ne peut pas être annulée."
-                },
-                if several { "Vider cette image" } else { "Oui, page vide" },
+                "Tout est effacé et remis comme au démarrage : dessin, calques (noms et
+ordre), images de l'animation, couleur, tailles et chronomètre.
+Cette action ne peut pas être annulée.",
+                "Oui, tout remettre à zéro",
             ),
             Confirm::DeleteFrame => (
                 "Supprimer cette image ?",
@@ -491,7 +489,7 @@ Cette action ne peut pas être annulée.",
                 "Oui, supprimer",
             ),
         };
-        let mut run = None;
+        let mut run = false;
         let mut cancel = false;
         egui::Window::new(title)
             .collapsible(false)
@@ -501,21 +499,10 @@ Cette action ne peut pas être annulée.",
                 ui.label(text);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let danger = |t: &str| {
-                        egui::Button::new(RichText::new(t).strong().color(Color32::WHITE))
-                            .fill(ALERT.gamma_multiply(0.6))
-                    };
-                    if ui.add(danger(yes)).clicked() {
-                        run = Some(what);
-                    }
-                    if what == Confirm::Reset && several {
-                        if ui
-                            .add(danger("Tout effacer (toutes les images)"))
-                            .on_hover_text("Supprime aussi toutes les autres images de l'animation")
-                            .clicked()
-                        {
-                            run = Some(Confirm::ResetAll);
-                        }
+                    let ok = egui::Button::new(RichText::new(yes).strong().color(Color32::WHITE))
+                        .fill(ALERT.gamma_multiply(0.6));
+                    if ui.add(ok).clicked() {
+                        run = true;
                     }
                     if ui.button("Annuler").clicked() {
                         cancel = true;
@@ -525,10 +512,9 @@ Cette action ne peut pas être annulée.",
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             cancel = true;
         }
-        if let Some(action) = run {
-            match action {
-                Confirm::Reset => self.clear_page(ctx),
-                Confirm::ResetAll => self.reset_all(ctx),
+        if run {
+            match what {
+                Confirm::Reset => self.reset_all(ctx),
                 Confirm::DeleteFrame => self.doc.delete_frame(),
             }
             self.confirm = None;
