@@ -6,7 +6,7 @@ use eframe::egui::{
     RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
 
-use crate::canvas::{BrushKind, BrushSettings, Document, Orientation};
+use crate::canvas::{BrushKind, BrushSettings, Document, MAX_FRAMES, Orientation};
 use crate::print::{self, PrintOutcome};
 
 // Colours of the interface (dark, calm, like a painting studio).
@@ -71,8 +71,21 @@ const FULLSCREEN_ZOOM: f32 = 0.63;
 const ZOOM_MIN: f32 = 0.05;
 const ZOOM_MAX: f32 = 16.0;
 
+/// Action destructive qui attend une confirmation.
+#[derive(Clone, Copy, PartialEq)]
+enum Confirm {
+    Reset,
+    DeleteFrame,
+}
+
 pub struct AtelierApp {
     doc: Document,
+    // animation
+    playing: bool,
+    fps: u32,
+    next_flip: f64,
+    shown_frame: usize,
+    confirm: Option<Confirm>,
     texture: Option<TextureHandle>,
     brush: BrushKind,
     sizes: [f32; 2], // remembered size per brush
@@ -103,6 +116,11 @@ impl AtelierApp {
         setup_style(&cc.egui_ctx);
         Self {
             doc: Document::new(Orientation::Paysage),
+            playing: false,
+            fps: 8,
+            next_flip: 0.0,
+            shown_frame: usize::MAX,
+            confirm: None,
             texture: None,
             brush: BrushKind::Stylo,
             sizes: [5.0, 30.0],
@@ -390,6 +408,177 @@ impl AtelierApp {
                     let ctx = ui.ctx().clone();
                     self.toggle_fullscreen(&ctx);
                 }
+                if ui
+                    .add(egui::Button::new("Remettre à zéro").min_size(Vec2::new(0.0, 28.0)))
+                    .on_hover_text("Tout effacer et repartir d'une page blanche")
+                    .clicked()
+                {
+                    self.confirm = Some(Confirm::Reset);
+                }
+            });
+        });
+    }
+
+    /// Remet tout à zéro : une seule page blanche, calques d'origine, une seule image.
+    fn reset_all(&mut self, ctx: &egui::Context) {
+        self.doc = Document::new(self.doc.orientation);
+        self.playing = false;
+        self.renaming = None;
+        self.set_status(ctx, "Page remise à zéro.");
+    }
+
+    /// Fenêtre « Êtes-vous sûr ? » pour les actions qu'on ne peut pas annuler.
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(what) = self.confirm else { return };
+        let (title, text, yes) = match what {
+            Confirm::Reset => (
+                "Remettre à zéro ?",
+                "Tout le dessin et toutes les images de l'animation seront effacés.\nCette action ne peut pas être annulée.",
+                "Oui, tout effacer",
+            ),
+            Confirm::DeleteFrame => (
+                "Supprimer cette image ?",
+                "L'image affichée sera supprimée de l'animation.\nCette action ne peut pas être annulée.",
+                "Oui, supprimer",
+            ),
+        };
+        let mut answer = None;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(text);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let ok = egui::Button::new(RichText::new(yes).strong().color(Color32::WHITE)).fill(ALERT.gamma_multiply(0.6));
+                    if ui.add(ok).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Annuler").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => {
+                match what {
+                    Confirm::Reset => self.reset_all(ctx),
+                    Confirm::DeleteFrame => self.doc.delete_frame(),
+                }
+                self.confirm = None;
+            }
+            Some(false) => self.confirm = None,
+            None => {}
+        }
+    }
+
+    // ------------------------------------------------------------------ animation
+
+    fn goto_frame(&mut self, i: usize) {
+        self.doc.goto_frame(i);
+    }
+
+    fn add_frame(&mut self, ctx: &egui::Context, copy: bool) {
+        if !self.doc.add_frame(copy) {
+            self.set_status(ctx, format!("Maximum : {MAX_FRAMES} images."));
+        }
+    }
+
+    /// Lecture de l'animation en boucle, à `fps` images par seconde.
+    fn play_tick(&mut self, ctx: &egui::Context) {
+        if !self.playing {
+            return;
+        }
+        let n = self.doc.frame_count();
+        if n < 2 {
+            self.playing = false;
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        if now >= self.next_flip {
+            let next = (self.doc.current_frame() + 1) % n;
+            self.doc.goto_frame(next);
+            self.next_flip = now + 1.0 / self.fps.max(1) as f64;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((self.next_flip - now).clamp(0.005, 1.0)));
+    }
+
+    fn frames_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let n = self.doc.frame_count();
+        let cur = self.doc.current_frame();
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("ANIMATION").size(11.5).strong().color(TEXT_DIM));
+
+            if ui.add_enabled(cur > 0, egui::Button::new(" < ")).on_hover_text("Image précédente (flèche gauche)").clicked() {
+                self.goto_frame(cur - 1);
+            }
+            let (label, tip) = if self.playing {
+                ("Arrêter", "Arrêter la lecture")
+            } else {
+                ("Lecture", "Jouer l'animation en boucle")
+            };
+            if ui.add_enabled(n > 1, egui::Button::new(label).min_size(Vec2::new(66.0, 0.0))).on_hover_text(tip).clicked() {
+                self.playing = !self.playing;
+                self.next_flip = 0.0;
+            }
+            if ui.add_enabled(cur + 1 < n, egui::Button::new(" > ")).on_hover_text("Image suivante (flèche droite)").clicked() {
+                self.goto_frame(cur + 1);
+            }
+            ui.label(RichText::new(format!("{} / {}", cur + 1, n)).strong());
+
+            ui.add_enabled_ui(!self.playing, |ui| {
+                let can_add = n < MAX_FRAMES;
+                if ui
+                    .add_enabled(can_add, egui::Button::new("+ Image"))
+                    .on_hover_text(format!("Nouvelle image blanche après celle-ci (jusqu'à {MAX_FRAMES})"))
+                    .clicked()
+                {
+                    self.add_frame(&ctx, false);
+                }
+                if ui
+                    .add_enabled(can_add, egui::Button::new("Dupliquer"))
+                    .on_hover_text("Nouvelle image : copie de celle-ci")
+                    .clicked()
+                {
+                    self.add_frame(&ctx, true);
+                }
+                if ui
+                    .add_enabled(n > 1, egui::Button::new("Supprimer"))
+                    .on_hover_text("Supprimer l'image affichée")
+                    .clicked()
+                {
+                    self.confirm = Some(Confirm::DeleteFrame);
+                }
+            });
+            ui.add(egui::DragValue::new(&mut self.fps).range(1..=24).speed(0.1).suffix(" img/s"))
+                .on_hover_text("Vitesse de lecture");
+            ui.separator();
+
+            // Liste des images (défile s'il y en a beaucoup).
+            let scroll_now = self.shown_frame != cur;
+            self.shown_frame = cur;
+            egui::ScrollArea::horizontal().auto_shrink([false, true]).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for i in 0..n {
+                        let r = ui.add(
+                            egui::Button::selectable(i == cur, format!("{}", i + 1))
+                                .min_size(Vec2::new(30.0, 24.0)),
+                        );
+                        if i == cur && scroll_now {
+                            r.scroll_to_me(Some(Align::Center));
+                        }
+                        if r.clicked() {
+                            self.goto_frame(i);
+                        }
+                    }
+                });
             });
         });
     }
@@ -675,7 +864,10 @@ impl AtelierApp {
         };
 
         // paint
-        if primary_pressed && hovered {
+        if primary_pressed && hovered && self.playing {
+            // Un clic sur la page arrête la lecture (sans dessiner).
+            self.playing = false;
+        } else if primary_pressed && hovered {
             if let Some(p) = ctx.input(|i| i.pointer.press_origin()) {
                 let (x, y) = to_img(p, page, self.zoom);
                 if !self.doc.layers[self.doc.active].visible {
@@ -730,6 +922,11 @@ impl AtelierApp {
             ui.label(RichText::new(format!("Zoom {:.0} %", self.zoom * 100.0)).color(TEXT_DIM));
             ui.separator();
             ui.label(
+                RichText::new(format!("Image {} / {}", self.doc.current_frame() + 1, self.doc.frame_count()))
+                    .color(TEXT_DIM),
+            );
+            ui.separator();
+            ui.label(
                 RichText::new(format!("Calque : {}", self.doc.layers[self.doc.active].name)).color(TEXT_DIM),
             );
             ui.separator();
@@ -750,6 +947,16 @@ impl AtelierApp {
     fn shortcuts(&mut self, ctx: &egui::Context, _view: Rect) {
         if ctx.egui_wants_keyboard_input() {
             return;
+        }
+        // Flèches gauche / droite : image précédente / suivante de l'animation.
+        let (prev, next) = ctx.input(|i| (i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight)));
+        if self.confirm.is_none() && !self.playing {
+            let cur = self.doc.current_frame();
+            if prev && cur > 0 {
+                self.goto_frame(cur - 1);
+            } else if next && cur + 1 < self.doc.frame_count() {
+                self.goto_frame(cur + 1);
+            }
         }
         let (undo, redo, print, bigger, smaller, full, esc) = ctx.input_mut(|i| {
             let cmd = egui::Modifiers::COMMAND;
@@ -838,6 +1045,7 @@ impl eframe::App for AtelierApp {
         let view_guess = ctx.content_rect();
         self.shortcuts(&ctx, view_guess);
         self.timer_tick(&ctx);
+        self.play_tick(&ctx);
 
         let panel_frame = egui::Frame::new().fill(BG_PANEL).inner_margin(Margin::symmetric(12, 10));
 
@@ -850,6 +1058,11 @@ impl eframe::App for AtelierApp {
             .frame(egui::Frame::new().fill(BG_DARK).inner_margin(Margin::symmetric(12, 3)))
             .exact_size(26.0)
             .show(ui, |ui| self.status_bar(ui));
+
+        egui::Panel::bottom("frames")
+            .frame(egui::Frame::new().fill(BG_PANEL).inner_margin(Margin::symmetric(12, 4)))
+            .exact_size(40.0)
+            .show(ui, |ui| self.frames_bar(ui));
 
         egui::Panel::left("colors")
             .frame(panel_frame)
@@ -870,6 +1083,8 @@ impl eframe::App for AtelierApp {
             });
 
         egui::CentralPanel::no_frame().show(ui, |ui| self.canvas_area(ui));
+
+        self.confirm_dialog(&ctx);
 
         self.handle_screenshot(&ctx);
     }

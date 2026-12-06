@@ -43,9 +43,46 @@ pub struct Layer {
     pub name: String,
     pub visible: bool,
     pub opacity: f32,
+    /// Pixel d'une image vierge pour ce calque (blanc pour le calque « Blanc »).
+    pub blank: [u8; 4],
     /// Straight (non-premultiplied) RGBA.
     pub pixels: Vec<[u8; 4]>,
 }
+
+/// Nombre maximal d'images d'une animation.
+pub const MAX_FRAMES: usize = 200;
+
+/// Pixels d'un calque, compressés par plages de pixels identiques (les calques
+/// presque vides tiennent en quelques octets : 100 images restent légères).
+#[derive(Clone)]
+struct Packed(Vec<([u8; 4], u32)>);
+
+impl Packed {
+    fn pack(px: &[[u8; 4]]) -> Packed {
+        let mut runs: Vec<([u8; 4], u32)> = Vec::new();
+        for p in px {
+            match runs.last_mut() {
+                Some((c, n)) if c == p => *n += 1,
+                _ => runs.push((*p, 1)),
+            }
+        }
+        runs.shrink_to_fit();
+        Packed(runs)
+    }
+
+    fn unpack(&self, len: usize) -> Vec<[u8; 4]> {
+        let mut out = Vec::with_capacity(len);
+        for (c, n) in &self.0 {
+            out.resize(out.len() + *n as usize, *c);
+        }
+        out.resize(len, [0, 0, 0, 0]);
+        out
+    }
+}
+
+/// Une image de l'animation rangée en mémoire : un calque compressé par identifiant.
+/// Un calque absent de la liste est vierge.
+type FrameData = Vec<(u64, Packed)>;
 
 #[derive(Clone, Copy, Debug)]
 pub struct IRect {
@@ -117,6 +154,10 @@ pub struct Document {
     mask: Vec<f32>,
     undo: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
+    /// Images de l'animation. L'image courante est dans `layers` ; sa case ici
+    /// n'est remplie que lorsqu'on la quitte.
+    frames: Vec<FrameData>,
+    current: usize,
 }
 
 const MAX_UNDO: usize = 40;
@@ -141,10 +182,13 @@ impl Document {
             mask: vec![0.0; w * h],
             undo: Vec::new(),
             redo: Vec::new(),
+            frames: vec![Vec::new()],
+            current: 0,
         };
         // Default stack, bottom to top: white background, colouring, drawing.
         doc.add_layer();
         doc.layers[0].name = "Blanc".into();
+        doc.layers[0].blank = [255, 255, 255, 255];
         doc.layers[0].pixels.fill([255, 255, 255, 255]);
         doc.add_layer();
         doc.layers[1].name = "Coloriage".into();
@@ -172,6 +216,7 @@ impl Document {
             name: format!("Calque {id}"),
             visible: true,
             opacity: 1.0,
+            blank: [0, 0, 0, 0],
             pixels: vec![[0, 0, 0, 0]; self.w * self.h],
         };
         let at = if self.layers.is_empty() { 0 } else { self.active + 1 };
@@ -186,6 +231,9 @@ impl Document {
         let removed = self.layers.remove(self.active);
         self.undo.retain(|u| u.layer_id != removed.id);
         self.redo.retain(|u| u.layer_id != removed.id);
+        for f in &mut self.frames {
+            f.retain(|(id, _)| *id != removed.id);
+        }
         if self.active >= self.layers.len() {
             self.active = self.layers.len() - 1;
         }
@@ -222,7 +270,7 @@ impl Document {
         // Keep the drawing centred on the new page.
         let off_x = (nw as isize - ow as isize) / 2;
         let off_y = (nh as isize - oh as isize) / 2;
-        for layer in &mut self.layers {
+        let recenter = |src: &[[u8; 4]]| -> Vec<[u8; 4]> {
             let mut px = vec![[0u8; 4]; nw * nh];
             for y in 0..nh {
                 let sy = y as isize - off_y;
@@ -234,10 +282,19 @@ impl Document {
                     if sx < 0 || sx >= ow as isize {
                         continue;
                     }
-                    px[y * nw + x] = layer.pixels[sy as usize * ow + sx as usize];
+                    px[y * nw + x] = src[sy as usize * ow + sx as usize];
                 }
             }
-            layer.pixels = px;
+            px
+        };
+        for layer in &mut self.layers {
+            layer.pixels = recenter(&layer.pixels);
+        }
+        // Les autres images de l'animation suivent le nouveau format.
+        for frame in &mut self.frames {
+            for (_, packed) in frame.iter_mut() {
+                *packed = Packed::pack(&recenter(&packed.unpack(ow * oh)));
+            }
         }
         self.w = nw;
         self.h = nh;
@@ -249,6 +306,77 @@ impl Document {
         self.redo.clear();
         self.size_changed = true;
         self.dirty = Some(self.full_rect());
+    }
+
+    // ---------------------------------------------------------------- animation
+
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn current_frame(&self) -> usize {
+        self.current
+    }
+
+    /// Range les calques de l'image courante (compressés) dans sa case.
+    fn store_current(&mut self) {
+        self.frames[self.current] = self
+            .layers
+            .iter()
+            .map(|l| (l.id, Packed::pack(&l.pixels)))
+            .collect();
+    }
+
+    /// Remplit les calques avec l'image `current` ; un calque absent est vierge.
+    fn load_current(&mut self) {
+        let n = self.w * self.h;
+        let data = std::mem::take(&mut self.frames[self.current]);
+        for layer in &mut self.layers {
+            layer.pixels = match data.iter().find(|(id, _)| *id == layer.id) {
+                Some((_, p)) => p.unpack(n),
+                None => vec![layer.blank; n],
+            };
+        }
+        self.undo.clear();
+        self.redo.clear();
+        self.mark_dirty(self.full_rect());
+    }
+
+    pub fn goto_frame(&mut self, i: usize) {
+        self.end_stroke();
+        if i >= self.frames.len() || i == self.current {
+            return;
+        }
+        self.store_current();
+        self.current = i;
+        self.load_current();
+    }
+
+    /// Ajoute une image après l'image courante (vierge, ou copie de celle-ci)
+    /// et s'y place. Renvoie `false` si la limite est atteinte.
+    pub fn add_frame(&mut self, copy: bool) -> bool {
+        self.end_stroke();
+        if self.frames.len() >= MAX_FRAMES {
+            return false;
+        }
+        self.store_current();
+        let new = if copy { self.frames[self.current].clone() } else { Vec::new() };
+        self.current += 1;
+        self.frames.insert(self.current, new);
+        self.load_current();
+        true
+    }
+
+    pub fn delete_frame(&mut self) {
+        self.end_stroke();
+        if self.frames.len() <= 1 {
+            return;
+        }
+        self.frames.remove(self.current);
+        if self.current >= self.frames.len() {
+            self.current = self.frames.len() - 1;
+        }
+        self.load_current();
     }
 
     // ---------------------------------------------------------------- compositing
@@ -584,6 +712,42 @@ mod tests {
         doc.dirty = Some(doc.full_rect());
         doc.update_composite();
         save(&doc, "shots/test-paysage.png");
+    }
+
+    #[test]
+    fn animation_frames() {
+        let mut doc = Document::new(Orientation::Paysage);
+        let s = BrushSettings { kind: BrushKind::Stylo, size: 20.0, opacity: 1.0, color: [200, 0, 0] };
+        // Une image par trait, jusqu'à la limite.
+        for k in 0..MAX_FRAMES {
+            let y = 100.0 + k as f32 * 4.0;
+            doc.begin_stroke(100.0, y, s);
+            doc.continue_stroke(600.0, y);
+            doc.end_stroke();
+            if k + 1 < MAX_FRAMES {
+                assert!(doc.add_frame(false));
+            }
+        }
+        assert_eq!(doc.frame_count(), MAX_FRAMES);
+        assert!(!doc.add_frame(false), "la limite doit être respectée");
+        // Une image blanche garde le papier blanc.
+        doc.goto_frame(0);
+        assert_eq!(doc.layers[0].pixels[0], [255, 255, 255, 255]);
+        let drawn = doc.layers[2].pixels.iter().filter(|p| p[3] > 0).count();
+        assert!(drawn > 0);
+        // Le dessin de l'image 0 revient intact après un tour des images.
+        for i in [50, 199, 0] {
+            doc.goto_frame(i);
+        }
+        assert_eq!(doc.layers[2].pixels.iter().filter(|p| p[3] > 0).count(), drawn);
+        // Dupliquer, puis changer de format : toutes les images suivent.
+        assert!(doc.frame_count() == MAX_FRAMES);
+        doc.delete_frame();
+        assert!(doc.add_frame(true));
+        assert_eq!(doc.layers[2].pixels.iter().filter(|p| p[3] > 0).count() > 0, true);
+        doc.set_orientation(Orientation::Portrait);
+        doc.goto_frame(7);
+        assert_eq!(doc.layers[2].pixels.len(), doc.w * doc.h);
     }
 
     fn save(doc: &Document, path: &str) {
