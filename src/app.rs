@@ -86,6 +86,9 @@ pub struct AtelierApp {
     fps: u32,
     next_flip: f64,
     shown_frame: usize,
+    /// Montrer l'image précédente à 50 % (hors lecture).
+    onion: bool,
+    onion_tex: Option<TextureHandle>,
     confirm: Option<Confirm>,
     texture: Option<TextureHandle>,
     brush: BrushKind,
@@ -121,6 +124,8 @@ impl AtelierApp {
             fps: 8,
             next_flip: 0.0,
             shown_frame: usize::MAX,
+            onion: true,
+            onion_tex: None,
             confirm: None,
             texture: None,
             brush: BrushKind::Stylo,
@@ -351,12 +356,7 @@ impl AtelierApp {
     }
 
     fn sync_texture(&mut self, ctx: &egui::Context) {
-        let opts = TextureOptions {
-            magnification: egui::TextureFilter::Nearest,
-            minification: egui::TextureFilter::Linear,
-            wrap_mode: egui::TextureWrapMode::ClampToEdge,
-            mipmap_mode: Some(egui::TextureFilter::Linear),
-        };
+        let opts = texture_opts();
         if self.doc.size_changed || self.texture.is_none() {
             self.doc.size_changed = false;
             self.doc.dirty = Some(self.doc.full_rect());
@@ -603,6 +603,14 @@ Cette action ne peut pas être annulée.",
                     self.confirm = Some(Confirm::DeleteFrame);
                 }
             });
+            if ui
+                .add(egui::Button::selectable(self.onion, "Image d'avant"))
+                .on_hover_text("Voir l'image précédente à 50 % pour dessiner la suivante (pas pendant la lecture)")
+                .clicked()
+            {
+                self.onion = !self.onion;
+                self.doc.onion_dirty = true;
+            }
             ui.add(egui::DragValue::new(&mut self.fps).range(1..=24).speed(0.1).suffix(" img/s"))
                 .on_hover_text("Vitesse de lecture");
             ui.separator();
@@ -872,6 +880,14 @@ Cette action ne peut pas être annulée.",
         self.apply_zoom(&ctx, view);
         self.sync_texture(&ctx);
 
+        // Image précédente à 50 % (calcul seulement quand elle change ; jamais pendant la lecture).
+        if self.onion && !self.playing && self.doc.onion_dirty {
+            let (w, h) = (self.doc.w, self.doc.h);
+            self.onion_tex = self.doc.onion_rgba().map(|px| {
+                ctx.load_texture("onion", ColorImage::from_rgba_unmultiplied([w, h], &px), texture_opts())
+            });
+        }
+
         let painter = ui.painter_at(view);
         painter.rect_filled(view, 0, BG_CANVAS);
 
@@ -889,6 +905,11 @@ Cette action ne peut pas être annulée.",
         }
         if let Some(t) = &self.texture {
             painter.image(t.id(), page, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        }
+        if self.onion && !self.playing && self.doc.current_frame() > 0 {
+            if let Some(t) = &self.onion_tex {
+                painter.image(t.id(), page, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            }
         }
 
         // Temps écoulé : le dessin clignote (voile rouge doux + cadre) jusqu'à la remise à zéro.
@@ -1266,6 +1287,15 @@ fn draw_thumb(p: &egui::Painter, rect: Rect, doc: &Document, idx: usize) {
         }
     }
     p.rect_stroke(rect, 3, Stroke::new(1.0, Color32::from_black_alpha(100)), StrokeKind::Inside);
+}
+
+fn texture_opts() -> TextureOptions {
+    TextureOptions {
+        magnification: egui::TextureFilter::Nearest,
+        minification: egui::TextureFilter::Linear,
+        wrap_mode: egui::TextureWrapMode::ClampToEdge,
+        mipmap_mode: Some(egui::TextureFilter::Linear),
+    }
 }
 
 fn setup_style(ctx: &egui::Context) {

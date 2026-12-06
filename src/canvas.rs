@@ -158,6 +158,8 @@ pub struct Document {
     /// n'est remplie que lorsqu'on la quitte.
     frames: Vec<FrameData>,
     current: usize,
+    /// L'image précédente (en transparence) doit être recalculée.
+    pub onion_dirty: bool,
 }
 
 const MAX_UNDO: usize = 40;
@@ -184,6 +186,7 @@ impl Document {
             redo: Vec::new(),
             frames: vec![Vec::new()],
             current: 0,
+            onion_dirty: true,
         };
         // Default stack, bottom to top: white background, colouring, drawing.
         doc.add_layer();
@@ -234,6 +237,7 @@ impl Document {
         for f in &mut self.frames {
             f.retain(|(id, _)| *id != removed.id);
         }
+        self.onion_dirty = true;
         if self.active >= self.layers.len() {
             self.active = self.layers.len() - 1;
         }
@@ -251,10 +255,12 @@ impl Document {
         } else {
             return;
         }
+        self.onion_dirty = true;
         self.mark_dirty(self.full_rect());
     }
 
     pub fn layers_changed(&mut self) {
+        self.onion_dirty = true;
         self.mark_dirty(self.full_rect());
     }
 
@@ -305,6 +311,7 @@ impl Document {
         self.undo.clear();
         self.redo.clear();
         self.size_changed = true;
+        self.onion_dirty = true;
         self.dirty = Some(self.full_rect());
     }
 
@@ -339,6 +346,7 @@ impl Document {
         }
         self.undo.clear();
         self.redo.clear();
+        self.onion_dirty = true;
         self.mark_dirty(self.full_rect());
     }
 
@@ -377,6 +385,54 @@ impl Document {
             self.current = self.frames.len() - 1;
         }
         self.load_current();
+    }
+
+    /// Dessin de l'image précédente (sans le papier blanc), à moitié transparent, en
+    /// RGBA non prémultiplié : pour l'afficher par-dessus l'image courante, comme un
+    /// calque de papier calque. `None` pour la première image.
+    pub fn onion_rgba(&mut self) -> Option<Vec<u8>> {
+        self.onion_dirty = false;
+        if self.current == 0 {
+            return None;
+        }
+        let n = self.w * self.h;
+        let data = &self.frames[self.current - 1];
+        // rgb prémultiplié par l'alpha, puis alpha
+        let mut acc = vec![[0.0f32; 4]; n];
+        for layer in &self.layers {
+            // le calque « papier » (opaque à l'origine) n'est pas montré
+            if !layer.visible || layer.opacity <= 0.0 || layer.blank[3] > 0 {
+                continue;
+            }
+            let Some((_, packed)) = data.iter().find(|(id, _)| *id == layer.id) else { continue };
+            let mut i = 0usize;
+            for (c, count) in &packed.0 {
+                let count = *count as usize;
+                if c[3] != 0 {
+                    let a = c[3] as f32 / 255.0 * layer.opacity;
+                    for px in &mut acc[i..(i + count).min(n)] {
+                        for k in 0..3 {
+                            px[k] = c[k] as f32 * a + px[k] * (1.0 - a);
+                        }
+                        px[3] = a + px[3] * (1.0 - a);
+                    }
+                }
+                i += count;
+            }
+        }
+        let mut out = Vec::with_capacity(n * 4);
+        for px in &acc {
+            let a = px[3];
+            if a <= 0.001 {
+                out.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                out.push((px[0] / a).round().clamp(0.0, 255.0) as u8);
+                out.push((px[1] / a).round().clamp(0.0, 255.0) as u8);
+                out.push((px[2] / a).round().clamp(0.0, 255.0) as u8);
+                out.push((a * 0.5 * 255.0).round().clamp(0.0, 255.0) as u8);
+            }
+        }
+        Some(out)
     }
 
     // ---------------------------------------------------------------- compositing
@@ -748,6 +804,27 @@ mod tests {
         doc.set_orientation(Orientation::Portrait);
         doc.goto_frame(7);
         assert_eq!(doc.layers[2].pixels.len(), doc.w * doc.h);
+    }
+
+    #[test]
+    fn onion_skin_shows_previous_frame_at_half_opacity() {
+        let mut doc = Document::new(Orientation::Paysage);
+        assert!(doc.onion_rgba().is_none(), "rien avant la première image");
+        let s = BrushSettings { kind: BrushKind::Stylo, size: 20.0, opacity: 1.0, color: [200, 0, 0] };
+        doc.begin_stroke(100.0, 100.0, s);
+        doc.continue_stroke(400.0, 100.0);
+        doc.end_stroke();
+        assert!(doc.add_frame(false));
+        assert!(doc.onion_dirty);
+        let px = doc.onion_rgba().expect("l'image 2 montre l'image 1");
+        assert!(!doc.onion_dirty);
+        let at = (100 * doc.w + 250) * 4;
+        assert_eq!(&px[at..at + 3], &[200, 0, 0], "couleur d'origine");
+        assert!((px[at + 3] as i32 - 128).abs() <= 1, "alpha 50 % : {}", px[at + 3]);
+        // le papier blanc n'est pas montré
+        assert_eq!(px[3], 0);
+        // l'image courante, elle, est vierge
+        assert!(doc.layers[2].pixels.iter().all(|p| p[3] == 0));
     }
 
     fn save(doc: &Document, path: &str) {
