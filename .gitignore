@@ -1,0 +1,5 @@
+/target
+/dist
+# Réglage propre à ce PC (chemin local de MinGW) : ne pas publier.
+/.cargo
+/.claude

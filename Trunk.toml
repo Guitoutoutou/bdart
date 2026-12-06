@@ -1,0 +1,5 @@
+[build]
+target = "index.html"
+dist = "dist"
+# Adresses relatives : le site fonctionne dans un sous-dossier (GitHub Pages).
+public_url = "./"

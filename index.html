@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Atelier — dessin</title>
+  <meta name="description" content="Atelier : une application de dessin simple (stylo, gomme, calques) qui s'utilise dans le navigateur.">
+  <meta name="theme-color" content="#222326">
+  <link data-trunk rel="rust" data-bin="atelier" data-wasm-opt="2">
+  <style>
+    html, body { margin: 0; height: 100%; background: #222326; overflow: hidden; }
+    canvas { display: block; width: 100%; height: 100%; }
+    #chargement {
+      position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+      color: #a8abb2; font: 16px system-ui, sans-serif; text-align: center; padding: 24px;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="atelier_canvas"></canvas>
+  <div id="chargement">Chargement d'Atelier…</div>
+</body>
+</html>
