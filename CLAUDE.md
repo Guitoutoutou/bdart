@@ -25,6 +25,7 @@ Notes pour continuer le travail avec Claude Code.
 - `src/main.rs` : options de fenêtre, option `--screenshot`.
 - `src/app.rs` : interface (barre du haut, couleurs à gauche, pinceaux + calques à droite,
   zone de dessin, raccourcis : Z = annuler, Ctrl+Z ignoré, Ctrl+Y = rétablir, F11 = plein écran).
+  Le chronomètre (compte à rebours réglable, sous les calques) est aussi dans `app.rs` : `timer_*` / `timer_panel`.
 - `src/canvas.rs` : page A4 150 dpi (paysage par défaut), calques Blanc/Coloriage/Dessin,
   stylo et gomme (lissage des traits), annuler/rétablir.
 - `src/print.rs` : impression via la boîte de dialogue Windows.

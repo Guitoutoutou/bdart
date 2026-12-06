@@ -11,6 +11,7 @@ Une application de dessin simple, en français, qui s'utilise **directement dans
 - 60 couleurs rangées dans l'ordre de la roue chromatique, plus noir, gris et blanc.
 - Calques (ajouter, supprimer, monter, descendre, masquer, renommer par double-clic).
 - Zoom, déplacement de la page, annuler / rétablir.
+- Chronomètre réglable (compte à rebours de 1 à 180 minutes) sous les calques : démarrer, pause, remise à zéro.
 - Impression (fenêtre d'impression du navigateur : on peut aussi « Enregistrer au format PDF »).
 
 Raccourcis : `Z` annuler, `Ctrl+Y` rétablir, `Ctrl+P` imprimer, `+` / `-` zoom, `0` page entière,

@@ -62,6 +62,9 @@ fn hsl(h: f32, s: f32, l: f32) -> Color32 {
 }
 
 const SIZE_PRESETS: [f32; 4] = [5.0, 15.0, 30.0, 80.0];
+/// Hauteur réservée au chronomètre sous la liste des calques.
+const TIMER_H: f32 = 150.0;
+const ALERT: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
 const ZOOM_MIN: f32 = 0.05;
 const ZOOM_MAX: f32 = 16.0;
 
@@ -80,6 +83,13 @@ pub struct AtelierApp {
     status: Option<(String, f64)>,
     renaming: Option<usize>,
     hwnd: isize,
+    // chronomètre (compte à rebours réglable)
+    timer_total: f64,
+    timer_left: f64,
+    /// Heure (horloge egui) à laquelle le décompte se termine ; `None` si à l'arrêt.
+    timer_end: Option<f64>,
+    /// Heure à laquelle le temps a été écoulé (pour faire clignoter l'affichage).
+    timer_done: Option<f64>,
     // --screenshot support
     screenshot_path: Option<PathBuf>,
     frame_count: u32,
@@ -105,6 +115,10 @@ impl AtelierApp {
             status: None,
             renaming: None,
             hwnd: window_handle(cc),
+            timer_total: 10.0 * 60.0,
+            timer_left: 10.0 * 60.0,
+            timer_end: None,
+            timer_done: None,
             screenshot_path,
             frame_count: 0,
             shot: Arc::new(Mutex::new(None)),
@@ -134,6 +148,125 @@ impl AtelierApp {
 
     fn set_status(&mut self, ctx: &egui::Context, msg: impl Into<String>) {
         self.status = Some((msg.into(), ctx.input(|i| i.time) + 5.0));
+    }
+
+    // ------------------------------------------------------------------ chronomètre
+
+    /// Règle la durée (en minutes) et remet le chronomètre à zéro.
+    fn timer_set_minutes(&mut self, minutes: u32) {
+        self.timer_total = minutes.clamp(1, 180) as f64 * 60.0;
+        self.timer_reset();
+    }
+
+    fn timer_reset(&mut self) {
+        self.timer_left = self.timer_total;
+        self.timer_end = None;
+        self.timer_done = None;
+    }
+
+    /// Met à jour le temps restant. L'horloge est absolue : le décompte continue
+    /// même si la fenêtre (ou l'onglet) est en arrière-plan.
+    fn timer_tick(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        if let Some(end) = self.timer_end {
+            self.timer_left = (end - now).max(0.0);
+            if self.timer_left <= 0.0 {
+                self.timer_end = None;
+                self.timer_done = Some(now);
+                self.set_status(ctx, "Temps écoulé !");
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
+        if self.timer_done.is_some_and(|t| now - t < 8.0) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    fn timer_panel(&mut self, ui: &mut egui::Ui) {
+        section_title(ui, "Chronomètre");
+        let now = ui.input(|i| i.time);
+        let running = self.timer_end.is_some();
+        let flashing = self
+            .timer_done
+            .is_some_and(|t| now - t < 8.0 && (((now - t) * 2.0) as i64) % 2 == 0);
+        let secs = self.timer_left.ceil() as u64;
+        let color = if self.timer_done.is_some() {
+            if flashing { Color32::WHITE } else { ALERT }
+        } else if running && secs <= 10 {
+            Color32::from_rgb(0xff, 0xb3, 0x4f)
+        } else if running {
+            Color32::WHITE
+        } else {
+            Color32::from_gray(210)
+        };
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new(format!("{:02}:{:02}", secs / 60, secs % 60))
+                    .size(34.0)
+                    .strong()
+                    .color(color),
+            );
+        });
+        ui.add_space(2.0);
+
+        // Réglage de la durée (impossible pendant le décompte).
+        ui.horizontal(|ui| {
+            ui.add_space(((ui.available_width() - 150.0) / 2.0).max(0.0));
+            let before = (self.timer_total / 60.0).round() as u32;
+            let mut mins = before;
+            ui.add_enabled_ui(!running, |ui| {
+                if ui.button(" − ").on_hover_text("Retirer 1 minute").clicked() {
+                    mins = mins.saturating_sub(1);
+                }
+                ui.add(egui::DragValue::new(&mut mins).range(1..=180).speed(0.1).suffix(" min"))
+                    .on_hover_text("Durée : glissez ou double-cliquez pour écrire");
+                if ui.button(" + ").on_hover_text("Ajouter 1 minute").clicked() {
+                    mins += 1;
+                }
+            });
+            if mins != before {
+                self.timer_set_minutes(mins);
+            }
+        });
+        ui.add_space(4.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            let w = ((ui.available_width() - 6.0) / 2.0).floor();
+            let paused = !running && self.timer_left > 0.0 && self.timer_left < self.timer_total;
+            let label = if running {
+                "Pause"
+            } else if paused {
+                "Reprendre"
+            } else {
+                "Démarrer"
+            };
+            let mut start = egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
+                .min_size(Vec2::new(w, 28.0));
+            if !running {
+                start = start.fill(ACCENT);
+            }
+            if ui.add(start).on_hover_text("Lancer ou mettre en pause le chronomètre").clicked() {
+                if let Some(end) = self.timer_end {
+                    self.timer_left = (end - now).max(0.0);
+                    self.timer_end = None;
+                } else {
+                    if self.timer_left <= 0.0 || self.timer_done.is_some() {
+                        self.timer_left = self.timer_total;
+                    }
+                    self.timer_done = None;
+                    self.timer_end = Some(now + self.timer_left);
+                }
+            }
+            if ui
+                .add(egui::Button::new("Remise à zéro").min_size(Vec2::new(w, 28.0)))
+                .on_hover_text("Revenir à la durée choisie")
+                .clicked()
+            {
+                self.timer_reset();
+            }
+        });
     }
 
     fn zoom_by(&mut self, factor: f32, anchor: Option<Pos2>, view: Rect) {
@@ -470,7 +603,7 @@ impl AtelierApp {
         ui.add_space(6.0);
 
         let n = self.doc.layers.len();
-        egui::ScrollArea::vertical().max_height(ui.available_height() - 4.0).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height((ui.available_height() - 4.0 - TIMER_H).max(60.0)).auto_shrink([false, true]).show(ui, |ui| {
             for idx in (0..n).rev() {
                 let active = idx == self.doc.active;
                 let frame = egui::Frame::new()
@@ -784,6 +917,7 @@ impl eframe::App for AtelierApp {
         let ctx = ui.ctx().clone();
         let view_guess = ctx.content_rect();
         self.shortcuts(&ctx, view_guess);
+        self.timer_tick(&ctx);
 
         let panel_frame = egui::Frame::new().fill(BG_PANEL).inner_margin(Margin::symmetric(12, 10));
 
@@ -811,6 +945,8 @@ impl eframe::App for AtelierApp {
                 self.brushes_panel(ui);
                 ui.add_space(14.0);
                 self.layers_panel(ui);
+                ui.add_space(10.0);
+                self.timer_panel(ui);
             });
 
         egui::CentralPanel::no_frame().show(ui, |ui| self.canvas_area(ui));
