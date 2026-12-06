@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{
-    self, Align, Color32, ColorImage, CornerRadius, Key, Layout, Margin, PointerButton, Pos2, Rect,
+    self, Align, Color32, ColorImage, CornerRadius, Key, Layout, Margin, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
 
@@ -65,6 +65,8 @@ const SIZE_PRESETS: [f32; 4] = [5.0, 15.0, 30.0, 80.0];
 /// Hauteur réservée au chronomètre sous la liste des calques.
 const TIMER_H: f32 = 150.0;
 const ALERT: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
+/// Zoom au démarrage (page A4 en paysage).
+const DEFAULT_ZOOM: f32 = 0.62;
 const ZOOM_MIN: f32 = 0.05;
 const ZOOM_MAX: f32 = 16.0;
 
@@ -79,7 +81,6 @@ pub struct AtelierApp {
     zoom: f32,
     pan: Vec2,
     fit_pending: bool,
-    panning: bool,
     status: Option<(String, f64)>,
     renaming: Option<usize>,
     hwnd: isize,
@@ -108,10 +109,9 @@ impl AtelierApp {
             palette: wheel_palette(),
             opacity: 1.0,
             color: Color32::BLACK,
-            zoom: 0.4,
+            zoom: DEFAULT_ZOOM,
             pan: Vec2::ZERO,
             fit_pending: true,
-            panning: false,
             status: None,
             renaming: None,
             hwnd: window_handle(cc),
@@ -269,18 +269,20 @@ impl AtelierApp {
         });
     }
 
-    fn zoom_by(&mut self, factor: f32, anchor: Option<Pos2>, view: Rect) {
-        let new_zoom = (self.zoom * factor).clamp(ZOOM_MIN, ZOOM_MAX);
-        let f = new_zoom / self.zoom;
-        if let Some(a) = anchor {
-            // keep the point under the cursor in place
-            let c = view.center() + self.pan;
-            let rel = a - c;
-            self.pan += rel - rel * f;
+    /// La page reste toujours centrée : le zoom ne la déplace pas.
+    fn zoom_by(&mut self, factor: f32, _anchor: Option<Pos2>, _view: Rect) {
+        self.zoom = (self.zoom * factor).clamp(ZOOM_MIN, ZOOM_MAX);
+        self.pan = Vec2::ZERO;
+    }
+
+    /// Vue par défaut : 62 % en paysage ; en portrait la page entière (elle est plus haute).
+    fn reset_view(&mut self, view: Rect) {
+        if self.doc.orientation == Orientation::Paysage {
+            self.zoom = DEFAULT_ZOOM;
+            self.pan = Vec2::ZERO;
         } else {
-            self.pan *= f;
+            self.fit(view);
         }
-        self.zoom = new_zoom;
     }
 
     fn fit(&mut self, view: Rect) {
@@ -668,7 +670,7 @@ impl AtelierApp {
         let (view, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let ctx = ui.ctx().clone();
         if self.fit_pending && view.width() > 50.0 {
-            self.fit(view);
+            self.reset_view(view);
             self.fit_pending = false;
         }
         self.sync_texture(&ctx);
@@ -693,7 +695,7 @@ impl AtelierApp {
         }
 
         // ---------------------------------------------------------- input
-        let (pointer, scroll, zoom_delta, primary_pressed, primary_down, secondary_down, middle_down, space, events) =
+        let (pointer, scroll, zoom_delta, primary_pressed, primary_down, events) =
             ctx.input(|i| {
                 (
                     i.pointer.hover_pos(),
@@ -701,9 +703,6 @@ impl AtelierApp {
                     i.zoom_delta(),
                     i.pointer.primary_pressed(),
                     i.pointer.primary_down(),
-                    i.pointer.button_down(PointerButton::Secondary),
-                    i.pointer.button_down(PointerButton::Middle),
-                    i.key_down(Key::Space),
                     i.events.clone(),
                 )
             });
@@ -720,23 +719,15 @@ impl AtelierApp {
             }
         }
 
-        // pan: middle button, right button, or space + left button
-        let pan_drag = resp.dragged_by(PointerButton::Middle)
-            || resp.dragged_by(PointerButton::Secondary)
-            || (space && resp.dragged_by(PointerButton::Primary));
-        if pan_drag {
-            self.pan += resp.drag_delta();
-            self.panning = true;
-        } else if !middle_down && !secondary_down && !primary_down {
-            self.panning = false;
-        }
+        // La page est fixe : aucun déplacement (ni clic droit, ni clic milieu, ni Espace).
+        self.pan = Vec2::ZERO;
 
         let to_img = |p: Pos2, page: Rect, zoom: f32| -> (f32, f32) {
             ((p.x - page.left()) / zoom, (p.y - page.top()) / zoom)
         };
 
         // paint
-        if primary_pressed && hovered && !space && !self.panning {
+        if primary_pressed && hovered {
             if let Some(p) = ctx.input(|i| i.pointer.press_origin()) {
                 let (x, y) = to_img(p, page, self.zoom);
                 if !self.doc.layers[self.doc.active].visible {
@@ -746,7 +737,7 @@ impl AtelierApp {
             }
         }
         if self.doc.is_stroking() {
-            if primary_down && !space {
+            if primary_down {
                 let mut moved = false;
                 for e in &events {
                     if let egui::Event::PointerMoved(p) = e {
@@ -765,9 +756,7 @@ impl AtelierApp {
         // brush outline under the cursor
         if let Some(p) = pointer {
             if view.contains(p) {
-                if space || self.panning {
-                    ctx.set_cursor_icon(if self.panning { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
-                } else {
+                {
                     let r = (self.size() * 0.5 * self.zoom).max(1.0);
                     painter.circle_stroke(p, r, Stroke::new(2.5, Color32::from_black_alpha(140)));
                     painter.circle_stroke(p, r, Stroke::new(1.0, Color32::WHITE));
